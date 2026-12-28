@@ -1,6 +1,6 @@
 # Tests (dev-only)
 
-Three checks that run outside REAPER. Nothing here ships with the plugin.
+Checks that run outside REAPER. Nothing here ships with the plugin.
 
 The first two need a Lua interpreter, provided by `lupa` — a Python package
 with Lua built in, so nothing has to be installed system-wide:
@@ -37,8 +37,7 @@ Covered:
    rather than the full three-minute timeout;
 6. a filename hint that contradicts the engine — the engine wins and the
    disagreement is named in the prompt;
-7. a filename hint the engine agrees with, applied at its own precision
-   (119.75, which the 0.5 grid would otherwise destroy);
+7. nearby filename hints (119.75 and 122) cannot override a stable 120 pulse;
 8. a trimmed item analysed over its own region: the fixture runs 90 / 112.5 /
    90 BPM in 20 s thirds and reads as 180 whole, so a result of 112.5 proves
    the middle third is what actually reached the engine;
@@ -88,3 +87,28 @@ needs the build venv from `dev/model_conversion/README.md`, passed as
 The custom Tempo panel is also exercised through gfx keyboard input: half/double
 tempo (including 56.25), invalid input followed by correction, range validation,
 and keyboard cancellation. The mock records result text drawn in the panel.
+
+Additional checks cover off-grid BPM, phase after leading silence, ambiguous
+tempo, major and minor triads with percussion, a fifth with no inferred mode,
+and clicks with no key.
+Action tests cover positive and negative shifts, playback speed, a changed
+item, protected items, tempo markers, pitch adjustment and cached results.
+The generated engine fixtures require NumPy in the Python running the tests.
+
+## Pulse regressions
+
+    dev/model_conversion/.venv314/Scripts/python.exe -B dev/test/test_pulse.py
+
+These isolate the phase selector from the audio decoder and check dense
+subdivisions, an inconsistent middle section, equally strong subdivisions and
+half/double-time agreement.
+
+## Tonal regressions
+
+    dev/model_conversion/.venv314/Scripts/python.exe -B dev/test/test_key.py
+
+The 108 synthetic cases cover all 12 roots, major and minor chords and open
+fifths, with three combinations of partials and bass level. Other tests cover
+detuning, silence, noise, a single pitch, isolated clicks and conflicting keys.
+The action suite checks the displayed note and cents after pitch adjustment
+on a cached result. Synthetic accuracy does not measure real-world accuracy.

@@ -26,7 +26,7 @@ SHA-256 of the shipped files:
 
 `tempocnn_engine/tempocnn_engine.exe`:
 ```text
-1B18C54B60451C0E62474C29BA71611DC560AE31EA62A027B99076A874306E9C
+B3CC7264A53F63BF23AA7ADD2350E25B0E82499C512785D1516A49C39FBA9B9A
 ```
 
 The model hash is the stable one: it identifies the converted weights and does

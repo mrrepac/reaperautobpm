@@ -135,6 +135,31 @@ def main():
         # parts sit at another tempo. Analysing the whole file must answer
         # something else, and the region must answer the region.
         import numpy as np
+        from generate_fixtures import SR
+        # Pulse fitting works off the half-BPM grid and with leading silence.
+        delay = 0.137
+        for expected in (117.33, 128.18):
+            audio = np.pad(make_groove(expected, 45), (round(delay * SR), 0))
+            path = workdir / "offset.wav"
+            write_wav(path, audio)
+            values, error = run_engine(command, path)
+            check(f"off-grid tempo {expected}", values is not None and
+                  on_grid(float(values["bpm"]), expected)[0] < 0.01, str(values or error))
+            check("beat after silence within 5 ms", values is not None and
+                  abs(float(values.get("anchor", -1)) - delay) < 0.005, str(values or error))
+
+        t = np.arange(SR * 12) / SR
+        for notes, key in [([60, 64, 67], "C major"), ([54, 57, 61], "F# minor"),
+                           ([60, 67], "C unknown")]:
+            chord = sum(np.sin(2 * np.pi * 440 * 2 ** ((n - 69) / 12) * t) for n in notes)
+            path = workdir / "tonal.wav"
+            write_wav(path, chord * 0.15 + 0.5 * make_click_track(120, 12))
+            values, error = run_engine(command, path)
+            check(f"key {key} with percussion", values is not None and
+                  values.get("key") == key, str(values or error))
+
+        values, error = run_engine(command, FIXTURES / "click_120bpm.wav")
+        check("no invented key for clicks", values is not None and "key" not in values)
         outer, inner = 90, 140
         head = make_click_track(outer, duration_s=30.0)
         middle = make_groove(inner, duration_s=30.0)
@@ -153,6 +178,7 @@ def main():
             check("whole file does not read as the region's tempo",
                   deviation >= GRID_MARGIN,
                   f"whole file gave {whole['bpm']} (agreement {whole.get('agreement')})")
+            check("mixed tempo has no grid anchor", "anchor" not in whole)
             check("mixed tempo shows up as window disagreement",
                   float(whole.get("agreement", 1)) < 1.0,
                   f"agreement {whole.get('agreement')}")

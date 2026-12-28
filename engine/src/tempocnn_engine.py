@@ -32,6 +32,8 @@ import onnxruntime as ort
 import soundfile as sf
 import soxr
 
+from musical_analysis import estimate_key, pulse_grid
+
 # Front end. Fixed by the trained model: these are the values tempo-cnn used.
 SR = 11025
 N_FFT = 1024
@@ -185,6 +187,10 @@ def read_features(path: str, offset: float = 0.0,
                   wrap: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """Returns the sliding-window network input and the raw mel spectrogram."""
     samples = load_audio(path, offset, duration, wrap)
+    return features_from_samples(samples)
+
+
+def features_from_samples(samples: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     if not np.any(samples):
         raise ValueError("selected audio region is silent")
     spectrogram = mel_spectrogram(samples)
@@ -270,7 +276,7 @@ def distribution_candidates(averaged: np.ndarray, limit: int = 3
     return candidates
 
 
-def window_agreement(prediction: np.ndarray, bpm: float) -> float:
+def window_agreement(prediction: np.ndarray, bpm: float, *, allow_octaves=False) -> float:
     """Share of windows hearing the same tempo, within 4%.
 
     Averaging the distribution hides disagreement: a file whose halves sit at
@@ -280,7 +286,9 @@ def window_agreement(prediction: np.ndarray, bpm: float) -> float:
     if prediction.shape[0] < 2 or bpm <= 0:
         return 1.0
     per_window = np.argmax(prediction, axis=1) + BPM_OFFSET
-    return float(np.mean(np.abs(per_window - bpm) / bpm <= 0.04))
+    levels = (0.5, 1.0, 2.0) if allow_octaves else (1.0,)
+    matched = [np.abs(per_window / (bpm * scale) - 1) <= 0.04 for scale in levels]
+    return float(np.mean(np.any(matched, axis=0)))
 
 
 # Fine refinement --------------------------------------------------------------
@@ -403,7 +411,8 @@ def snap_to_loop(bpm: float, length_seconds: float | None
 
 def estimate(audio_path: str, offset: float = 0.0, duration: float | None = None,
              snap_length: float | None = None, wrap: bool = False) -> dict:
-    windows, spectrogram = read_features(audio_path, offset, duration, wrap)
+    samples = load_audio(audio_path, offset, duration, wrap)
+    windows, spectrogram = features_from_samples(samples)
 
     session = ort.InferenceSession(str(model_path()),
                                    providers=["CPUExecutionProvider"])
@@ -429,7 +438,22 @@ def estimate(audio_path: str, offset: float = 0.0, duration: float | None = None
         result["prominence"] = refined[1]
         result["origin"] = "refined"
 
+    key, tentative, cents = estimate_key(samples, SR)
+    if key:
+        result.update(key=key, key_tentative=tentative, tuning_cents=cents)
+    # Half/double disagreement is not evidence of tempo changes when the
+    # attacks independently support the same beat grid throughout the clip.
+    compatible = window_agreement(prediction, network_bpm, allow_octaves=True)
+    grid = pulse_grid(samples, SR, result["bpm"]) if compatible >= 0.6 else None
+    if grid:
+        result["agreement"] = compatible
+        result["bpm"], result["anchor"] = grid
+        result["origin"] = "pulse"
+
     snapped = snap_to_loop(result["bpm"], snap_length)
+    # A coincidental whole-bar length must not override a strong pulse fit.
+    if snapped and grid and abs(snapped[0] - grid[0]) * len(samples) / SR / grid[0] > 0.008:
+        snapped = None
     if snapped is not None:
         result["bpm"] = snapped[0]
         result["loop_beats"] = snapped[1]
@@ -495,6 +519,14 @@ def format_result(result: dict) -> str:
         f"origin: {result['origin']}",
         f"agreement: {result['agreement']:.3f}",
     ]
+    if "key" in result:
+        lines.append(f"key: {result['key']}")
+        if result.get("key_tentative"):
+            lines.append("key_tentative: 1")
+        if result.get("tuning_cents"):
+            lines.append(f"tuning_cents: {result['tuning_cents']}")
+    if "anchor" in result:
+        lines.append(f"anchor: {result['anchor']:.6f}")
     if "loop_beats" in result:
         lines.append(f"loop_beats: {result['loop_beats']}")
     if result["candidates"]:

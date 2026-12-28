@@ -1,5 +1,5 @@
 -- @description Detect beat BPM with TempoCNN and set project tempo
--- @version 3.1.0
+-- @version 3.3.0
 -- @author reaperplug
 -- @about
 --   Uses TempoCNN (deeptemp_k16).
@@ -12,14 +12,9 @@ local ANALYSIS_TIMEOUT_MS = 180000
 local MIN_ACCEPTED_BPM = 20
 local MAX_ACCEPTED_BPM = 960
 
--- Tempo grid. Half-BPM tempos are real material -- 112.5 and 87.5 both turned
--- up in practice -- and the engine's fine refinement resolves them to about
--- 0.05 BPM, so a 0.5 step is measured rather than decorative.
+-- Preserve non-standard tempos when attacks corroborate a precise estimate.
 local BPM_STEP = 0.5
--- A value the engine derived exactly (whole bars in the item, or a number read
--- out of the file) is not improved by the grid, so it is only snapped when it
--- lands on one anyway. Otherwise an exact 117.333 would become a wrong 117.5.
-local EXACT_SNAP_TOLERANCE = 0.06
+local PULSE_SNAP_TOLERANCE = 0.02
 
 local ENGINE_FILENAME = "tempocnn_engine" .. package.config:sub(1, 1) .. "tempocnn_engine.exe"
 local LAUNCHER_FILENAME = "launch_engine.ps1"
@@ -34,7 +29,7 @@ local LAUNCH_CONFIRM_MS = 20000
 
 local EXT_SECTION = "reaperplug_engine_bpm"
 local EXT_RUNNING_KEY = "analysis_started_at"
-local EXT_CACHE_KEY = "analysis_cache"
+local EXT_CACHE_KEY = "analysis_cache_v4"
 local EXT_REVIEW_KEY = "review_open"
 
 -- Results are kept for the session only. Keyed on path, size and region, which
@@ -59,7 +54,7 @@ end
 -- Progress window -------------------------------------------------------------
 
 local PROGRESS_WIDTH = 540
-local PROGRESS_HEIGHT = 440
+local PROGRESS_HEIGHT = 508
 local progress = { visible = false, caption = "", mouse_down = false }
 local palette = {
   bg = {0.055, 0.067, 0.082}, panel = {0.09, 0.11, 0.13},
@@ -147,7 +142,7 @@ function progress.update(elapsed, stage)
   if not progress.visible then return true end
   local char, click = input_frame()
   if char < 0 or char == 27 then return false end
-  backdrop("Определение темпа")
+  backdrop("Темп, сетка и тональность")
   label(stage .. "…", 28, 153, 3)
   label(fit(progress.caption, gfx.w - 56), 28, 198, 1, "muted")
   local bar_x, bar_y, bar_w = 28, 252, gfx.w - 56
@@ -179,11 +174,9 @@ end
 
 -- Tempo values ----------------------------------------------------------------
 
--- The detected tempo is snapped to the 0.5 grid; a value the engine derived
--- exactly keeps its own precision unless the grid happens to fit it.
-local function quantize_bpm(bpm, exact)
+local function quantize_bpm(bpm, precise)
   local snapped = math.floor(bpm / BPM_STEP + 0.5) * BPM_STEP
-  if exact and math.abs(snapped - bpm) > EXACT_SNAP_TOLERANCE then
+  if precise and math.abs(snapped - bpm) > PULSE_SNAP_TOLERANCE then
     return math.floor(bpm * 1000 + 0.5) / 1000
   end
   return snapped
@@ -443,6 +436,10 @@ local function parse_engine_output(output)
     return nil, "Движок не смог определить BPM:\n" .. (output or "")
   end
   return {
+    key = output:match("key: *([A-G]#? %a+)"),
+    key_tentative = output:match("key_tentative: *1") ~= nil,
+    tuning_cents = tonumber(output:match("tuning_cents: *(%-?%d+)")) or 0,
+    anchor = tonumber(output:match("anchor: *([%d%.]+)")),
     bpm = bpm,
     bpm_cnn = tonumber(output:match("bpm_cnn:%s*([%d%.]+)")) or bpm,
     confidence = tonumber(output:match("confidence:%s*([%d%.%-]+)")) or 0,
@@ -527,6 +524,10 @@ local function cache_lookup(signature)
         agreement = tonumber(fields[6]) or 1,
         loop_beats = tonumber(fields[7]),
         candidates = fields[8] or "",
+        key = fields[9] ~= "" and fields[9] or nil,
+        anchor = tonumber(fields[10]),
+        key_tentative = fields[11] == "1",
+        tuning_cents = tonumber(fields[12]) or 0,
         cached = true,
       }
     end
@@ -544,6 +545,10 @@ local function cache_store(signature, result)
     string.format("%.4f", result.agreement or 1),
     result.loop_beats and tostring(result.loop_beats) or "",
     result.candidates or "",
+    result.key or "",
+    result.anchor and string.format("%.6f", result.anchor) or "",
+    result.key_tentative and "1" or "0",
+    tostring(result.tuning_cents or 0),
   }, "\t")
 
   local kept = { record }
@@ -727,13 +732,15 @@ end
 
 -- Tempo -----------------------------------------------------------------------
 
-local function apply_result(project, item, bpm)
+local function apply_result(project, item, bpm, position)
   reaper.Undo_BeginBlock2(project)
   -- Project tempo must change without stretching the reference beat.
   reaper.SetMediaItemInfo_Value(item, "C_BEATATTACHMODE", 0)
   reaper.SetCurrentBPM(project, bpm, false)
+  local moved = not position or reaper.SetMediaItemPosition(item, position, false)
   reaper.Undo_EndBlock2(project, "Detect beat BPM with TempoCNN and set project tempo", -1)
   reaper.UpdateArrange()
+  if not moved then fail("Темп применён, но сдвинуть item не удалось. Ctrl+Z отменит изменение.") end
   return bpm
 end
 
@@ -743,37 +750,24 @@ end
 -- result. The returned bpm is what the prompt offers; everything else is the
 -- caption that says where it came from and what else it could be.
 local function describe(result, hint_bpm, hint_origin, playrate)
-  local engine_bpm = result.bpm * playrate
-  local exact = result.origin == "loop"
-  -- Whole bars in the item pin the tempo exactly, so that is worth saying in
-  -- place of a confidence the exact answer did not come from.
-  local engine_note = result.loop_beats
-    and string.format("loop %d долей", result.loop_beats)
-    or string.format("conf %.2f", result.confidence)
-  local notes = {}
-  local chosen
+  local precise = result.origin == "pulse" or result.origin == "refined"
+  local source_bpm = result.origin == "loop" and round_typed_bpm(result.bpm)
+    or quantize_bpm(result.bpm, precise)
+  local bpm = round_typed_bpm(source_bpm * playrate)
+  local notes = {result.loop_beats and string.format("loop %d долей", result.loop_beats)
+    or (result.anchor and "Ритм подтверждён" or string.format("conf %.2f", result.confidence))}
 
   if hint_bpm then
-    local hinted = hint_bpm * playrate
-    -- A number written into the file is exact where the engine only estimates,
-    -- so when the two agree the written one is the better answer -- and it is
-    -- the one that can carry a .5. When they disagree the engine wins: a tag
-    -- copied by DJ software is most often wrong about the metric level, which
-    -- is exactly what half/double in the caption is for.
-    if math.abs(hinted - engine_bpm) <= engine_bpm * 0.02 then
-      chosen, exact = hinted, true
-      notes[#notes + 1] = hint_origin .. " ≈ " .. format_bpm(engine_bpm)
-    else
-      chosen = engine_bpm
-      notes[#notes + 1] = engine_note
-      notes[#notes + 1] = hint_origin .. " " .. format_bpm(hinted) .. " ≠"
+    -- Trust a label only within measurement noise. Pulse and loop measurements
+    -- already have their own precision, so never replace them with a label.
+    local tolerance = (result.anchor or result.origin == "loop") and 0.02 or 0.10
+    local agrees = math.abs(hint_bpm - result.bpm) <= tolerance
+    if agrees and not result.anchor and result.origin ~= "loop" then
+      bpm = round_typed_bpm(hint_bpm * playrate)
     end
-  else
-    chosen = engine_bpm
-    notes[#notes + 1] = engine_note
+    notes[#notes + 1] = hint_origin .. " " .. format_bpm(hint_bpm * playrate)
+      .. (agrees and " ≈" or " ≠")
   end
-
-  local bpm = quantize_bpm(chosen, exact)
 
   -- The network's own runner-up, when it has one, says more about the metric
   -- level than arithmetic does.
@@ -802,7 +796,46 @@ end
 -- Confirmation ----------------------------------------------------------------
 
 -- A deferred panel keeps REAPER usable while the result is being reviewed.
-local function confirm_and_apply(project, item, bpm, title)
+local notes = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"}
+
+local function sounding_key(key, take, tuning_cents)
+  if not key then return "не определена" end
+  local pitch = reaper.GetMediaItemTakeInfo_Value(take, "D_PITCH")
+  if reaper.GetMediaItemTakeInfo_Value(take, "B_PPITCH") == 0 then
+    pitch = pitch + 12 * math.log(take_playrate(take), 2)
+  end
+  pitch = pitch + (tuning_cents or 0) / 100
+  local shift = math.floor(pitch + 0.5)
+  local root, mode = key:match("^([A-G]#?) (%a+)$")
+  for i, name in ipairs(notes) do
+    if name == root then
+      local cents = math.floor((pitch - shift) * 100 + 0.5)
+      local suffix = mode == "unknown" and " · лад неясен" or " " .. mode
+      return notes[(i - 1 + shift) % 12 + 1] .. suffix
+        .. (cents ~= 0 and string.format(" (%+d ¢)", cents) or "")
+    end
+  end
+  return "не определена"
+end
+
+local function alignment_target(project, item, take, anchor, bpm)
+  if not anchor or not bpm then return nil, "Нет устойчивой пульсации" end
+  if reaper.CountTempoTimeSigMarkers(project) > 0 then return nil, "В проекте есть маркеры темпа" end
+  if reaper.GetMediaItemInfo_Value(item, "C_LOCK") ~= 0 then return nil, "Item заблокирован" end
+  if reaper.GetMediaItemInfo_Value(item, "I_GROUPID") ~= 0 then return nil, "Item входит в группу" end
+  if reaper.GetTakeNumStretchMarkers(take) > 0 then return nil, "Есть маркеры растяжения" end
+  local position = reaper.GetMediaItemInfo_Value(item, "D_POSITION")
+  local period = 60 / bpm
+  local beat = position + anchor
+  local target = math.floor(beat / period + 0.5) * period - anchor
+  if target < -0.000001 then target = target + period end
+  target = math.max(0, target)
+  local delta = (target - position) * 1000
+  if math.abs(delta) < 0.5 then return nil, "Уже на сетке" end
+  return target, string.format("Сдвиг %+.0f мс", delta)
+end
+
+local function confirm_and_apply(project, item, bpm, title, analysis)
   if not reaper.ValidatePtr2(project, item, "MediaItem*") then
     fail("Анализ завершён, но исходный item или проект уже закрыт.")
     return
@@ -812,6 +845,23 @@ local function confirm_and_apply(project, item, bpm, title)
   reaper.SetExtState(EXT_SECTION, EXT_REVIEW_KEY, "1", false)
   local value, selected, focus = format_bpm(bpm), true, 1
   local error_text
+  local align, preview = false, nil
+  local take = analysis.take
+  local function current()
+    return reaper.ValidatePtr2(project, item, "MediaItem*")
+      and reaper.GetActiveTake(item) == take
+      and reaper.GetMediaItemTake_Source(take) == analysis.source
+      and take_playrate(take) == analysis.rate
+      and reaper.GetMediaItemTakeInfo_Value(take, "D_STARTOFFS") == analysis.offset
+      and reaper.GetMediaItemInfo_Value(item, "D_LENGTH") == analysis.length
+      and reaper.GetMediaItemInfo_Value(item, "B_LOOPSRC") == analysis.loop
+      and reaper.GetMediaItemInfo_Value(item, "D_POSITION") == analysis.position
+  end
+  local function stale()
+    progress.close()
+    fail("Item изменён или закрыт. Запустите анализ заново.")
+  end
+  if not current() then stale(); return end
   local details = title:match(" · half .- · (.*)") or title
   if details:find("темп непостоянный", 1, true) then
     details = "Темп непостоянный · " .. details:gsub(",? ?темп непостоянный", "")
@@ -829,14 +879,13 @@ local function confirm_and_apply(project, item, bpm, title)
       focus = 1
       return false
     end
-    -- The item can be deleted while this nonmodal panel is open.
-    if not reaper.ValidatePtr2(project, item, "MediaItem*") then
-      progress.close()
-      fail("Исходный item или проект уже закрыт.")
-      return true
+    if not current() then stale(); return true end
+    if align and (not preview or preview ~= alignment_target(project, item, take, analysis.anchor, n)) then
+      align, error_text = false, "Сдвиг изменился. Проверьте привязку ещё раз."
+      return false
     end
     progress.close()
-    apply_result(project, item, n)
+    apply_result(project, item, n, align and preview or nil)
     return true
   end
   local function scale(factor)
@@ -850,8 +899,13 @@ local function confirm_and_apply(project, item, bpm, title)
   local function frame()
     local char, click = input_frame()
     if char < 0 or char == 27 then progress.close(); return end
+    if not current() then stale(); return end
+    local target, reason = alignment_target(project, item, take, analysis.anchor, valid_value())
+    if target ~= preview then align = false end
+    preview = target
     if char == 9 then
-      focus = (focus - 1 + ((gfx.mouse_cap & 8) ~= 0 and -1 or 1)) % 5 + 1
+      local count = target and 6 or 5
+      focus = (focus - 1 + ((gfx.mouse_cap & 8) ~= 0 and -1 or 1)) % count + 1
     end
     if focus == 1 then
       if char == 1 then selected = true end
@@ -868,9 +922,17 @@ local function confirm_and_apply(project, item, bpm, title)
       if focus == 2 then scale(0.5)
       elseif focus == 3 then scale(2)
       elseif focus == 4 then progress.close(); return
+      elseif focus == 6 then align = target and not align or false
       elseif submit() then return end
     end
-    backdrop("Темп найден · проверьте и примените")
+    backdrop("Темп найден")
+    local key_label = analysis.key and analysis.key:find("unknown", 1, true)
+      and "Тоника" or "Тональность"
+    if analysis.key_tentative then key_label = "Вероятно" end
+    local key_text = key_label .. "  ·  " .. sounding_key(analysis.key, take, analysis.tuning_cents)
+    local key_color = analysis.key_tentative and "warning" or (analysis.key and "accent" or "muted")
+    gfx.setfont(1)
+    label(key_text, gfx.w - 28 - gfx.measurestr(key_text), 91, 1, key_color)
     local field_w = gfx.w - 56
     box(28, 144, field_w, 96, "panel")
     if focus == 1 then box(28, 144, field_w, 96, "accent", false) end
@@ -883,9 +945,19 @@ local function confirm_and_apply(project, item, bpm, title)
     if button("× 2", 124, 254, 86, false, click, focus == 3) then scale(2); focus = 3 end
     label("Исходный: " .. format_bpm(bpm) .. " BPM", 228, 265, 2, "muted")
     label(fit(error_text or details, gfx.w - 56, 2), 28, 313, 2, error_text and "warning" or "muted")
-    label("Enter — применить · Esc — отменить", 28, 343, 2, "muted")
-    if button("Отмена", 28, 376, 124, false, click, focus == 4) then progress.close(); return end
-    if button("Применить", gfx.w - 216, 376, 188, true, click, focus == 5) then
+    if click and target and inside(28, 342, field_w, 44) then
+      focus, align = 6, not align
+    end
+    box(28, 342, field_w, 44, "panel")
+    if focus == 6 then box(28, 342, field_w, 44, "accent", false) end
+    box(42, 355, 18, 18, align and "accent" or "muted", align)
+    if align then box(47, 360, 8, 8, "ink") end
+    label("Привязать к четвертям", 72, 353, 1, target and "text" or "muted")
+    gfx.setfont(2)
+    label(reason, gfx.w - 42 - gfx.measurestr(reason), 356, 2, target and "accent" or "muted")
+    label("Enter — применить · Esc — отменить", 28, 404, 2, "muted")
+    if button("Отмена", 28, 444, 124, false, click, focus == 4) then progress.close(); return end
+    if button("Применить", gfx.w - 216, 444, 188, true, click, focus == 5) then
       if submit() then return end
     end
     gfx.update()
@@ -924,6 +996,23 @@ local function main()
   local playrate = take_playrate(take)
   local region = analysis_region(item, take, source, nested)
   local hinted_bpm, hint_origin = exact_bpm_hint(source)
+  local analysis = {
+    take = take, source = reaper.GetMediaItemTake_Source(take), rate = playrate,
+    offset = reaper.GetMediaItemTakeInfo_Value(take, "D_STARTOFFS"),
+    length = reaper.GetMediaItemInfo_Value(item, "D_LENGTH"),
+    loop = reaper.GetMediaItemInfo_Value(item, "B_LOOPSRC"),
+    position = reaper.GetMediaItemInfo_Value(item, "D_POSITION"),
+  }
+  local function review(result)
+    local bpm, title = describe(result, hinted_bpm, hint_origin, playrate)
+    if not nested and analysis.offset >= 0 and result.anchor then
+      analysis.anchor = result.anchor / playrate
+    end
+    analysis.key = result.key
+    analysis.key_tentative = result.key_tentative
+    analysis.tuning_cents = result.tuning_cents
+    confirm_and_apply(project, item, bpm, title, analysis)
+  end
 
   local audio_path = reaper.GetMediaSourceFileName(source)
   if not audio_path or audio_path == "" or not reaper.file_exists(audio_path) then
@@ -932,7 +1021,7 @@ local function main()
       local bpm = quantize_bpm(hinted_bpm * playrate, true)
       confirm_and_apply(project, item, bpm, string.format(
         "%s BPM · half %s / double %s · %s", format_bpm(bpm),
-        format_bpm(bpm / 2), format_bpm(bpm * 2), hint_origin))
+        format_bpm(bpm / 2), format_bpm(bpm * 2), hint_origin), analysis)
       return
     end
     fail("Движок может анализировать только audio source, сохранённый как файл.")
@@ -942,8 +1031,7 @@ local function main()
   local signature = cache_signature(audio_path, region)
   local cached = cache_lookup(signature)
   if cached then
-    local bpm, title = describe(cached, hinted_bpm, hint_origin, playrate)
-    confirm_and_apply(project, item, bpm, title)
+    review(cached)
     return
   end
 
@@ -953,8 +1041,7 @@ local function main()
       return
     end
     cache_store(signature, result)
-    local bpm, title = describe(result, hinted_bpm, hint_origin, playrate)
-    confirm_and_apply(project, item, bpm, title)
+    review(result)
   end)
 end
 

@@ -35,6 +35,8 @@ function reaper.GetMediaFileMetadata() return 0, "" end
 -- source length to work out which region of the file to analyse; a mock that
 -- answered the same number to every query would hide a swapped parameter.
 function reaper.GetMediaItemTakeInfo_Value(_, parameter)
+  if parameter == "D_PITCH" then return config.pitch or 0 end
+  if parameter == "B_PPITCH" then return config.preserve_pitch and 1 or 0 end
   if parameter == "D_PLAYRATE" then return config.playrate or 1 end
   if parameter == "D_STARTOFFS" then return config.start_offset or 0 end
   return 0
@@ -49,6 +51,8 @@ function reaper.GetMediaItem() return ITEM end
 function reaper.GetSelectedTrack() return nil end
 function reaper.GetMediaItem_Track() return "track" end
 function reaper.GetMediaItemInfo_Value(_, parameter)
+  if parameter == "D_POSITION" then return M.position or config.position or 0 end
+  if parameter == "C_LOCK" then return config.locked and 1 or 0 end
   if parameter == "D_LENGTH" then return config.item_length or 0 end
   if parameter == "B_LOOPSRC" then return config.loop_source and 1 or 0 end
   return 0
@@ -59,6 +63,14 @@ function reaper.GetCursorPositionEx() return 0 end
 
 function reaper.SetCurrentBPM(_, bpm) M.bpm_set = bpm; record("bpm", bpm) end
 function reaper.SetMediaItemInfo_Value() end
+function reaper.CountTempoTimeSigMarkers() return config.markers or 0 end
+function reaper.GetTakeNumStretchMarkers() return config.stretch or 0 end
+function reaper.SetMediaItemPosition(item, position)
+  assert(item == ITEM)
+  M.position = position
+  record("position", position)
+  return true
+end
 function reaper.Undo_BeginBlock2(project) assert(project == PROJECT) end
 function reaper.Undo_EndBlock2(project) assert(project == PROJECT) end
 function reaper.UpdateArrange() end
@@ -117,6 +129,7 @@ end
 function gfx.quit() gfx_open = false; record("gfx_quit", true) end
 function gfx.getchar()
   if confirming then
+    if config.edit_during_review then config.position = 7 end
     if config.cancel_prompt then return 27 end
     if config.ui_keys then
       answer_pos = answer_pos + 1
@@ -135,6 +148,8 @@ function gfx.set() end
 function gfx.rect() end
 function gfx.drawstr(text)
   if text:find("Темп найден", 1, true) then confirming = true end
+  if confirming and gfx.y == 91 and text ~= "Темп найден" then M.key_text = text end
+  if confirming and gfx.y == 356 then M.grid_text = text end
   if confirming and gfx.y == 313 and not prompt_recorded then
     record("prompt", text)
     prompt_recorded = true

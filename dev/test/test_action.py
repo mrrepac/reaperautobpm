@@ -6,6 +6,7 @@ including a non-ASCII audio path all the way through the real engine.
 
 Usage: python dev/test/test_action.py   (needs lupa; see dev/test/README.md)
 """
+import math
 import os
 import shutil
 import subprocess
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import time
 import wave
+from array import array
 from pathlib import Path
 
 from lupa import LuaRuntime
@@ -228,16 +230,14 @@ check("engine tempo wins", mock.bpm_set == 120, f"got {mock.bpm_set}")
 check("disagreement is spelled out", "≠" in "".join(prompt_titles(mock)),
       "".join(prompt_titles(mock)))
 
-# 7 -- a filename hint the engine agrees with keeps its own precision. 119.75
-# is not on the 0.5 grid, and an exact number is not improved by being snapped
-# to one.
-agreeing = WORKDIR / "Трек 119.75 BPM.wav"
-shutil.copyfile(AUDIO, agreeing)
-mock, _ = run_case("7. Filename hint the engine agrees with",
-                   {"audio_path": str(agreeing)})
-check("exact hint applied unrounded", mock.bpm_set == 119.75, f"got {mock.bpm_set}")
-check("agreement is spelled out", "≈" in "".join(prompt_titles(mock)),
-      "".join(prompt_titles(mock)))
+# Even a small error in a label can add up to a beat of drift.
+for hint in (119.75, 122, 120):
+    named = WORKDIR / f"Трек {hint} BPM.wav"
+    shutil.copyfile(AUDIO, named)
+    mock, _ = run_case(f"7. Filename hint {hint} vs stable 120", {"audio_path": str(named)})
+    check("pulse fit wins", mock.bpm_set == 120, f"got {mock.bpm_set}")
+    check("hint comparison", ("≈" if hint == 120 else "≠") in "".join(prompt_titles(mock)),
+          "".join(prompt_titles(mock)))
 
 # 8 -- a trimmed item is analysed over its own region only. The file runs
 # 90 / 112.5 / 90 BPM in 20 s thirds; the whole file reads as 180, so a result
@@ -312,6 +312,79 @@ for name, keys, expected in [
     })
     check(name, mock.bpm_set == expected, f"got {mock.bpm_set}")
     check("result window closed", not mock.window_open())
+
+# A pulse after 137 ms of silence should land exactly on a quarter note.
+with wave.open(str(AUDIO), "rb") as f:
+    params, clicks = f.getparams(), f.readframes(f.getnframes())
+offset = WORKDIR / "offset.wav"
+with wave.open(str(offset), "wb") as out:
+    out.setparams(params)
+    out.writeframes(bytes(round(params.framerate * 0.137) * params.sampwidth * params.nchannels) + clicks)
+
+
+def key_sequence(*codes):
+    return dict(enumerate(codes, 1))
+
+
+# Tab past the original five controls, tick alignment, return to BPM and apply.
+align_keys = key_sequence(9, 9, 9, 9, 9, 32, 9, 13)
+for options, target in [
+    ({}, None), ({"ui_keys": align_keys}, 0.363),
+    ({"ui_keys": align_keys, "position": 1.05}, 0.863),
+    ({"ui_keys": align_keys, "playrate": 2, "position": 1.0}, 0.9315),
+    ({"ui_keys": key_sequence(9, 9, 9, 9, 9, 32, 27)}, None),
+    ({"locked": True}, None), ({"markers": 1}, None), ({"stretch": 1}, None),
+    ({"edit_during_review": True}, None),
+]:
+    mock, _ = run_case(f"Grid preview {options}", {"audio_path": str(offset), **options})
+    check("expected position", mock.position is None if target is None else
+          mock.position is not None and abs(mock.position - target) < 0.005,
+          f"position={mock.position} preview={mock.grid_text}")
+    if options.get("edit_during_review"):
+        check("stale review blocked", mock.bpm_set is None and "изменён" in mock.messages())
+    if options.get("locked") or options.get("markers") or options.get("stretch"):
+        check("alignment disabled", "Сдвиг" not in mock.grid_text)
+
+tonal = WORKDIR / "chord.wav"
+samples = array("h", clicks)
+for i in range(len(samples)):
+    t = i / params.framerate
+    samples[i] = int(samples[i] * 0.5 + 4200 * sum(
+        math.sin(2 * math.pi * 440 * 2 ** ((note - 69) / 12) * t) for note in (54, 57, 61)))
+with wave.open(str(tonal), "wb") as out:
+    out.setparams(params)
+    out.writeframes(samples.tobytes())
+mock, host = run_case("Key, pitch shift and cached alignment", {
+    "audio_path": str(tonal), "pitch": 1, "position": 1.1,
+}, passes=2)
+check("transposed key survives cache", "G minor" in mock.key_text, mock.key_text)
+check("cached pulse preview", "Сдвиг" in mock.grid_text and len(host.launched) == 1)
+check("alignment is opt-in", mock.position is None)
+
+with wave.open(str(tonal), "wb") as out:
+    out.setparams(params)
+    dyad = array("h", (int(4800 * (math.sin(i * 2 * math.pi * 220 / params.framerate)
+                                   + math.sin(i * 2 * math.pi * 330 / params.framerate)))
+                       for i in range(len(samples))))
+    out.writeframes(dyad.tobytes())
+mock, _ = run_case("No major/minor guess for an open fifth", {
+    "audio_path": str(tonal), "pitch": 1,
+})
+check("root-only label", mock.key_text is not None and "A# · лад неясен" in mock.key_text,
+      mock.key_text)
+
+# The measured offset combines with the take pitch before rounding the root.
+with wave.open(str(tonal), "wb") as out:
+    out.setparams(params)
+    frequencies = [440 * 2 ** ((note - 69 + 0.35) / 12) for note in (60, 63, 67)]
+    chord = array("h", (int(4200 * sum(math.sin(i * 2 * math.pi * f / params.framerate)
+                                      for f in frequencies)) for i in range(len(samples))))
+    out.writeframes(chord.tobytes())
+mock, host = run_case("Tuning survives cache and combines with fractional take pitch", {
+    "audio_path": str(tonal), "pitch": 0.4,
+}, passes=2)
+check("shifted root with residual cents", "C# minor (-25 ¢)" in mock.key_text
+      and len(host.launched) == 1, mock.key_text)
 
 shutil.rmtree(WORKDIR.parent, ignore_errors=True)
 
