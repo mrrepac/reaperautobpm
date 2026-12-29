@@ -1,5 +1,5 @@
 -- @description Detect beat BPM with TempoCNN and set project tempo
--- @version 3.3.0
+-- @version 3.4.0
 -- @author reaperplug
 -- @about
 --   Uses TempoCNN (deeptemp_k16).
@@ -29,7 +29,7 @@ local LAUNCH_CONFIRM_MS = 20000
 
 local EXT_SECTION = "reaperplug_engine_bpm"
 local EXT_RUNNING_KEY = "analysis_started_at"
-local EXT_CACHE_KEY = "analysis_cache_v4"
+local EXT_CACHE_KEY = "analysis_cache_v6"
 local EXT_REVIEW_KEY = "review_open"
 
 -- Results are kept for the session only. Keyed on path, size and region, which

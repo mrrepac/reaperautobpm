@@ -110,5 +110,8 @@ half/double-time agreement.
 The 108 synthetic cases cover all 12 roots, major and minor chords and open
 fifths, with three combinations of partials and bass level. Other tests cover
 detuning, silence, noise, a single pitch, isolated clicks and conflicting keys.
+Phrase tests cover repeated progressions, a minor passage closing on a major
+chord, a cut loop and an unrelated ending. They also check that additional
+key suggestions carry the tentative flag.
 The action suite checks the displayed note and cents after pitch adjustment
 on a cached result. Synthetic accuracy does not measure real-world accuracy.
